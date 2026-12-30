@@ -8,6 +8,15 @@ SOCKS5 and HTTP CONNECT proxies, client and server, for [Blood](https://github.c
 
 The package opens no socket and looks up no name. You supply both, and the compiler holds it to that.
 
+## Install
+
+```sh
+blood pkg add github:sting8k/blood-netip@v0.1.0 --name blood_netip
+blood pkg add github:sting8k/blood-socks@v0.1.0 --name blood_socks --caps Scheduler
+```
+
+Your code names proxy addresses with `blood_netip`, so it needs both.
+
 ## Client
 
 ```blood
