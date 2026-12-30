@@ -1,0 +1,87 @@
+namespace blood_socks
+
+/// A host name: 1 to 253 ASCII letters, digits, `-`, `_` and `.`. It is never an IP address, which
+/// belongs in `Target.Addr`, and holds nothing that could end a line of an HTTP request.
+/// Its last label is not a number, as in `127.1` or `0x7f.1`: some resolvers read those as an IPv4
+/// address, and no real name ends in one.
+/// An international name must be in its `xn--` form.
+@derive(Eq, Hash)
+pub struct Name {
+    priv text: str
+}
+
+pub fn Name.parse(s: str) -> Name fails { Malformed } {
+    let bs: [u8] = s
+    if bs.is_empty() || bs.len() > 253 { fail Malformed { at: 0 } }
+    for i in 0..bs.len() {
+        let c = bs[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { fail Malformed { at: i } }
+    }
+    let end = if bs[bs.len() - 1] == '.' { bs.len() - 1 } else { bs.len() }
+    let last = match std.bytes.rfind_byte(bs[..end], '.') {
+        .Some(dot) => dot + 1,
+        .None => 0,
+    }
+    if is_number(bs[last..end]) { fail Malformed { at: last } }
+    // Not `.clone()`: of a slice of the caller's text, that would keep a view.
+    Name { text: "$s" }
+}
+
+/// Whether a label is empty, all digits, or starts with `0x`.
+priv fn is_number(label: [u8]) -> bool {
+    if label.len() >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') { return true }
+    for c in label { if c < '0' || c > '9' { return false } }
+    true
+}
+
+pub fn Name.text(n: Name) -> view str { n.text }
+
+impl Show for Name {
+    fn show(x: Self, mut s: str) { s.push(x.text) }
+}
+
+/// Where a client wants to go. A `Name` is sent to a proxy as it is and looked up there.
+@derive(Eq, Hash)
+pub enum Target {
+    Addr(blood_netip.AddrPort)
+    Name { name: Name, port: u16 }
+}
+
+/// Parses `example.com:443`, `192.0.2.1:80` or `[2001:db8::1]:80`.
+pub fn Target.parse(s: str) -> Target fails { Malformed } {
+    match try blood_netip.AddrPort.parse(s) {
+        .Ok(addr) => return .Addr(addr),
+        .Err(_) => {},
+    }
+    let bs: [u8] = s
+    let .Some(colon) = std.bytes.rfind_byte(bs, ':') else { fail Malformed { at: bs.len() } }
+    // A port has the same rules here as in an `AddrPort`, so let that parse it.
+    let port = blood_netip.AddrPort.parse("0.0.0.0${s[colon..]}") catch { Malformed { .. } => fail Malformed { at: colon + 1 } }
+    let name = Name.parse(s[..colon])?
+    .Name { name, port: port.port }
+}
+
+/// The target for a bare host, an IP address or a name.
+pub fn Target.from_host(host: str, port: u16) -> Target fails { Malformed } {
+    match try blood_netip.Addr.parse(host) {
+        .Ok(addr) => .Addr(blood_netip.AddrPort { addr, port }),
+        .Err(_) => .Name { name: Name.parse(host)?, port },
+    }
+}
+
+/// Whether the target names a zone, which means something only on the machine it was written on.
+priv fn has_zone(t: Target) -> bool { t is .Addr(a) && !a.addr.zone().is_none() }
+
+impl Show for Target {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Addr(a) => Show.show(a, mut s),
+            .Name { name, port } => {
+                s.push(name.text)
+                s.push(":")
+                s.push_u64(port.to_u64())
+            },
+        }
+    }
+}

@@ -1,0 +1,14 @@
+/// A proxy server and a client on `blood_socks`, and the layers over `std.sys.Net` to copy.
+Package {
+    name: "socks_example"
+    entry: "socks_example.main"
+    caps: [.Net, .Clock, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "blood_socks", caps: [.Scheduler] }
+        Dep {
+            name: "blood_netip"
+            source: .Git { url: "https://github.com/sting8k/blood-netip.git", tag: "v0.1.0" }
+            caps: []
+        }
+    ]
+}

@@ -1,0 +1,92 @@
+namespace blood_socks
+
+/// A client of the server that has no tunnel yet.
+priv linear struct Guest {
+    client: std.os.Fd
+    hello: Hello
+    // To be sent, from `sent` on, before anything more is read.
+    tx: Vec<u8>
+    sent: u64
+    // Refused: once `tx` is out, only its hanging up is waited for.
+    leaving: bool
+    dropped: u64
+    until_ns: u64
+    interest: std.sys.Interest
+}
+
+/// Where a guest stands after its turn.
+priv enum GuestTurn {
+    Waiting
+    /// It wants to go there. Nothing is watched or pending any more.
+    Ready(Target)
+    Gone
+}
+
+/// The time a refused client has to hang up. Closing with its bytes unread would reset the
+/// connection and could destroy the refusal on its way.
+const LEAVE_NS: u64 = 1_000_000_000
+
+priv fn guest_new(move client: std.os.Fd, until_ns: u64) -> Guest {
+    Guest {
+        client,
+        hello: Hello { rx: std.bytes.Bytes.new(), at: 0, stage: .First },
+        tx: [],
+        sent: 0,
+        leaving: false,
+        dropped: 0,
+        until_ns,
+        interest: std.sys.Interest.empty(),
+    }
+}
+
+/// A guest that is told `why` and shown out.
+priv fn guest_refused(move client: std.os.Fd, move why: Vec<u8>, now_ns: u64) -> Guest {
+    let g = guest_new(move client, now_ns + LEAVE_NS)
+    g.tx = why
+    g.leaving = true
+    g
+}
+
+/// Takes a guest as far as it goes without waiting.
+priv fn guest_turn(mut g: Guest, access: Access, now_ns: u64) -> GuestTurn needs { Stream } fails { std.sys.IoError } {
+    // Each round reads or moves on a step, and both are bounded: a head by its longest length,
+    // what a leaving client still sends by the same.
+    loop {
+        while g.sent < g.tx.len() {
+            let .Some(n) = Stream.write(g.client, g.tx.view_of()[g.sent..])? else { return .Waiting }
+            g.sent += n
+            if g.leaving && g.sent == g.tx.len() { Stream.finish(g.client)? }
+        }
+        if g.leaving {
+            g.hello.rx.clear()
+            let .Some(n) = Stream.read(g.client, mut g.hello.rx, HEAD_MAX)? else { return .Waiting }
+            g.dropped += n
+            if n == 0 || g.dropped > 8 * HEAD_MAX { return .Gone }
+            continue
+        }
+        match hello_step(mut g.hello, access) {
+            .More => {
+                let .Some(n) = Stream.read(g.client, mut g.hello.rx, HEAD_MAX)? else { return .Waiting }
+                if n == 0 { return .Gone }
+            },
+            .Say(bytes) => {
+                g.tx = bytes.clone()
+                g.sent = 0
+            },
+            .Refuse(bytes) => {
+                g.tx = bytes.clone()
+                g.sent = 0
+                g.leaving = true
+                g.until_ns = now_ns + LEAVE_NS
+            },
+            .Drop => return .Gone,
+            .Ready(to) => return .Ready(to.clone()),
+        }
+    }
+}
+
+priv fn guest_watch(mut g: Guest, mut p: std.sys.Poller, slot: u64) needs { Wait } fails { std.sys.IoError } {
+    let interest = std.sys.Interest.of(if g.sent < g.tx.len() { .Writable } else { .Readable })
+    watch(mut p, g.client.borrow(), 2 * slot, g.interest, interest)?
+    g.interest = interest
+}

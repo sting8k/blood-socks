@@ -1,0 +1,165 @@
+namespace blood_socks
+
+// SOCKS5 (RFC 1928) with its user name and password step (RFC 1929).
+
+const NO_LOGIN: u8 = 0
+const LOGIN: u8 = 2
+const NO_METHOD: u8 = 0xff
+
+/// Connects through a SOCKS5 proxy, which looks names up itself (what curl calls `socks5h`):
+/// this layer has no `Resolve` to do it with. `limit_ms` bounds the exchange with the proxy.
+pub layer Connect.Socks5(proxy: blood_netip.AddrPort, move login: Option<Login>, limit_ms: u64): Connect needs { Dial, Stream, Wait } {
+    fn connect(to: Target) -> std.os.Fd fails { Error } {
+        through(.Socks5, proxy, login, limit_ms, to)?
+    }
+}
+
+priv fn socks5_ask(mut t: Talk, fd: std.os.Fd, to: Target, login: Option<Login>) needs { Stream, Wait } fails { std.sys.IoError, Error } {
+    if login.is_some() { talk_send(mut t, fd, [5, 2, NO_LOGIN, LOGIN])? } else { talk_send(mut t, fd, [5, 1, NO_LOGIN])? }
+    let choice = talk_take(mut t, fd, 2)?
+    if choice[0] != 5 { fail .BadProxy }
+    if choice[1] == LOGIN && login is .Some(l) {
+        let m = std.bytes.Bytes.new()
+        m.push_byte(1)
+        push_short(mut m, l.user)
+        push_short(mut m, l.password.expose())
+        talk_send(mut t, fd, m)?
+        if talk_take(mut t, fd, 2)?[1] != 0 { fail .LoginRefused }
+    } else if choice[1] == NO_METHOD {
+        fail .LoginRefused
+    } else if choice[1] != NO_LOGIN {
+        fail .BadProxy
+    }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(b"\x05\x01\x00")
+    let port = match to {
+        .Addr(a) => {
+            match a.addr {
+                .V4(v4) => {
+                    m.push_byte(1)
+                    m.push_bytes(v4.octets())
+                },
+                .V6 { ip, .. } => {
+                    m.push_byte(4)
+                    m.push_bytes(ip.octets())
+                },
+            }
+            a.port
+        },
+        .Name { name, port } => {
+            m.push_byte(3)
+            push_short(mut m, name.text)
+            port
+        },
+    }
+    m.push_u16_be(port)
+    talk_send(mut t, fd, m)?
+    let head = talk_take(mut t, fd, 4)?
+    if head[0] != 5 { fail .BadProxy }
+    // Some proxies end a refusal here, without an address.
+    if head[1] != 0 { fail socks5_error(head[1]) }
+    if socks5_host(mut t, fd, head[3])?.is_none() { fail .BadProxy }
+    let _ = talk_take(mut t, fd, 2)?
+}
+
+/// Appends `s`, at most 255 bytes, after a byte with its length.
+priv fn push_short(mut m: std.bytes.Bytes, s: str) {
+    m.push_byte(s.len().to_u8())
+    m.push_str(s)
+}
+
+/// Reads an address of the kind `kind` as text, or `.None` for a kind there is not or a name
+/// that is not text.
+priv fn socks5_host(mut t: Talk, fd: std.os.Fd, kind: u8) -> Option<str> needs { Stream, Wait } fails { std.sys.IoError } {
+    match kind {
+        1 => {
+            let b = talk_take(mut t, fd, 4)?
+            .Some(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 0)).text())
+        },
+        3 => {
+            let n = talk_take(mut t, fd, 1)?[0]
+            let b = talk_take(mut t, fd, n.to_u64())?
+            (try b.to_str()).ok()
+        },
+        4 => {
+            let b = talk_take(mut t, fd, 16)?
+            .Some(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, 0), lo: std.bytes.load_u64_be(b, 8) }.text())
+        },
+        _ => .None,
+    }
+}
+
+/// The first message of a client: the login methods it offers.
+priv fn socks5_methods(mut h: Hello, access: Access) -> Step {
+    let b = h.rx.view_of()
+    if b.len() < 2 || b.len() < 2 + b[1].to_u64() { return .More }
+    let want = if access is .Open { NO_LOGIN } else { LOGIN }
+    if !has(b[2..2 + b[1].to_u64()], want) { return .Refuse([5, NO_METHOD]) }
+    h.at = 2 + b[1].to_u64()
+    h.stage = if want == LOGIN { .Socks5Login } else { .Socks5Request }
+    .Say([5, want])
+}
+
+priv fn socks5_login(mut h: Hello, access: Access) -> Step {
+    let b = h.rx.view_of()[h.at..]
+    if b.len() < 2 { return .More }
+    let user_end = 2 + b[1].to_u64()
+    if b.len() <= user_end { return .More }
+    let end = user_end + 1 + b[user_end].to_u64()
+    if b.len() < end { return .More }
+    let known = access is .Password(logins) && admits(logins, b[2..user_end], b[user_end + 1..end])
+    if b[0] != 1 || !known { return .Refuse([1, 1]) }
+    h.at += end
+    h.stage = .Socks5Request
+    .Say([1, 0])
+}
+
+priv fn socks5_request(mut h: Hello) -> Step {
+    let b = h.rx.view_of()[h.at..]
+    if b.len() < 5 { return .More }
+    if b[0] != 5 { return .Drop }
+    let host_end: u64 = match b[3] {
+        1 => 8,
+        3 => 5 + b[4].to_u64(),
+        4 => 20,
+        _ => return .Refuse(socks5_reply(8).to_vec()),
+    }
+    if b.len() < host_end + 2 { return .More }
+    if b[1] != 1 { return .Refuse(socks5_reply(7).to_vec()) }
+    let port = std.bytes.load_u16_be(b, host_end)
+    let to: Option<Target> = match b[3] {
+        1 => .Some(.Addr(blood_netip.AddrPort { addr: .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 4))), port })),
+        4 => .Some(.Addr(blood_netip.AddrPort { addr: .V6 { ip: std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, 4), lo: std.bytes.load_u64_be(b, 12) } }, port })),
+        _ => (try Target.from_host(std.bytes.to_str(b[5..host_end]) ?? "", port)).ok(),
+    }
+    let .Some(to) = to else { return .Refuse(socks5_reply(8).to_vec()) }
+    if has_zone(to) { return .Refuse(socks5_reply(8).to_vec()) }
+    h.at += host_end + 2
+    .Ready(to)
+}
+
+/// A reply with code `code`. Its address is all zero: the client has no use for the real one.
+priv fn socks5_reply(code: u8) -> [u8; 10] { [5, code, 0, 1, 0, 0, 0, 0, 0, 0] }
+
+priv fn socks5_code(e: Error) -> u8 {
+    match e {
+        .NotAllowed => 2,
+        .NetworkUnreachable => 3,
+        .HostUnreachable | .TimedOut => 4,
+        .Refused => 5,
+        .BadTarget => 8,
+        .LoginRefused | .BadProxy | .Failed => 1,
+    }
+}
+
+priv fn socks5_error(code: u8) -> Error {
+    match code {
+        2 => .NotAllowed,
+        3 => .NetworkUnreachable,
+        4 => .HostUnreachable,
+        5 => .Refused,
+        6 => .TimedOut,
+        8 => .BadTarget,
+        _ => .Failed,
+    }
+}

@@ -1,0 +1,95 @@
+namespace socks_example
+
+// The host's side of `blood_socks`, to copy into a program: its services over `std.sys`.
+
+pub layer NetStream: blood_socks.Stream needs { std.sys.Net } {
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, true)? }
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError } {
+        try { .Some(std.sys.Net.recv_upto(fd, mut into, max)?) } catch { e => if e.kind is .WouldBlock { .None } else { fail e } }
+    }
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        try { .Some(std.sys.Net.send_vectored2(fd, bytes, [])?) } catch { e => if e.kind is .WouldBlock { .None } else { fail e } }
+    }
+    fn finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn close(move fd: std.os.Fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+pub layer NetWait: blood_socks.Wait needs { std.sys.Poll, std.sys.Clock } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register_fd(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify_fd(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: std.os.BorrowedFd) fails { std.sys.IoError } { std.sys.Poll.deregister_fd(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+pub layer NetListener: blood_socks.Listener needs { std.sys.Net } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+}
+
+/// Connects within ten seconds. Unless `private` is set it allows only the addresses `is_public`
+/// does, so that the proxy is no way into the machine or the network it runs in.
+pub layer NetDial(private: bool): blood_socks.Dial needs { std.sys.Net } {
+    fn dial(to: blood_netip.AddrPort) -> std.os.Fd fails { blood_socks.Error } {
+        if !private && !is_public(to.addr) { fail .NotAllowed }
+        let sa = to.to_socket_addr() catch { _ => fail .BadTarget }
+        std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+            std.sys.IoError { kind, .. } => fail match kind {
+                .TimedOut => blood_socks.Error.TimedOut,
+                .Other { code } if code == std.os.ECONNREFUSED => blood_socks.Error.Refused,
+                .Other { code } if code == std.os.ENETUNREACH => blood_socks.Error.NetworkUnreachable,
+                .Other { code } if code == std.os.EHOSTUNREACH => blood_socks.Error.HostUnreachable,
+                _ => blood_socks.Error.Failed,
+            }
+        }
+    }
+}
+
+/// The ranges below `is_public` leaves out: this host, private and carrier networks, link-local
+/// (cloud metadata lives there), tests, multicast and the rest of the unassigned space.
+const NOT_PUBLIC: [str; 13] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3",
+    // Inside the public IPv6 space, but each carries an IPv4 address or stands for another one.
+    "2001::/23", "2002::/16", "3fff::/20",
+]
+
+/// Whether `a` is an address of the public internet. IPv6 passes only from `2000::/3`, the part in
+/// use there, which leaves out `::1`, private and link-local ones and IPv4 ones in NAT64 form.
+pub fn is_public(a: blood_netip.Addr) -> bool {
+    let u = a.with_zone(blood_netip.Zone.NONE).unmap()
+    if u.is_6() && !in_net(u, "2000::/3") { return false }
+    for net in NOT_PUBLIC { if in_net(u, net) { return false } }
+    true
+}
+
+priv fn in_net(a: blood_netip.Addr, net: str) -> bool {
+    // A net that does not parse contains everything: better to refuse too much.
+    let p = blood_netip.Prefix.parse(net) catch { Malformed { .. } => return true }
+    p.contains(a)
+}
+
+test "only public addresses are public" {
+    for s in ["1.1.1.1", "100.63.255.255", "100.128.0.0", "2606:4700::1111", "::ffff:1.1.1.1"] { assert is_public(blood_netip.Addr.parse(s)?) }
+    let not = [
+        "0.0.0.0", "0.1.2.3", "10.1.2.3", "100.100.100.200", "127.0.0.1", "169.254.169.254", "172.31.0.1", "192.168.1.1",
+        "224.0.0.1", "255.255.255.255", "::", "::1", "::1%lo0", "::7f00:1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::",
+        "2001:0:1::", "fc00::1", "fe80::1", "ff02::1",
+    ]
+    for s in not { assert !is_public(blood_netip.Addr.parse(s)?) }
+}
+
+/// Looks names up with the host's DNS: a choice this program makes, not the package.
+pub layer HostResolve: blood_socks.Resolve needs { std.sys.Dns } {
+    fn resolve(name: blood_socks.Name) -> Vec<blood_netip.Addr> fails { NotFound } {
+        let found = std.sys.Dns.resolve("$name") catch { _ => fail NotFound {} }
+        [blood_netip.Addr.parse(s) catch { Malformed { .. } => fail NotFound {} } for s in found]
+    }
+}

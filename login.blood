@@ -1,0 +1,55 @@
+namespace blood_socks
+
+/// A user name and password both protocols can carry. Its password never prints.
+pub struct Login {
+    priv user: str
+    priv password: std.Redacted<str>
+}
+
+/// Why `Login.new` refused: `at` says nothing about the text itself.
+@derive(Copy, Eq, Show)
+pub enum BadLogin { User, Password }
+
+/// Each must be 1 to 255 bytes without control characters, and `user` must not contain `:`,
+/// which HTTP uses to end it.
+pub fn Login.new(user: str, password: str) -> Login fails { BadLogin } {
+    if !is_login_text(user) || user.contains(":") { fail .User }
+    if !is_login_text(password) { fail .Password }
+    // Not `.clone()`: of a slice of the caller's text, that would keep a view.
+    Login { user: "$user", password: std.Redacted.new("$password") }
+}
+
+priv fn is_login_text(s: str) -> bool {
+    let bs: [u8] = s
+    for c in bs { if c < ' ' || c == 127 { return false } }
+    !bs.is_empty() && bs.len() <= 255
+}
+
+impl Show for Login {
+    fn show(x: Self, mut s: str) {
+        s.push(x.user)
+        s.push(":")
+        Show.show(x.password, mut s)
+    }
+}
+
+/// Who may use a server. There is no default: an open proxy has to be asked for.
+pub enum Access {
+    /// Anyone who can reach the port.
+    Open
+    /// Only with one of these logins.
+    Password(Vec<Login>)
+}
+
+/// Whether the login is a known one. It compares with every login in full, so that the time
+/// taken does not tell how much was right.
+priv fn admits(logins: Vec<Login>, user: [u8], password: [u8]) -> bool {
+    let found = false
+    for l in logins {
+        let same_user = std.crypto.ct_eq(user, l.user)
+        let secret: view str = l.password.expose()
+        let same_password = std.crypto.ct_eq(password, secret)
+        if same_user && same_password { found = true }
+    }
+    found
+}

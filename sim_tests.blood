@@ -1,0 +1,426 @@
+namespace blood_socks
+
+// A network in memory for the tests: `SimNet`, with short reads and delays, under virtual time.
+// The tasks are real threads, as the VM's fibers have no channels or atomics. `SimNet` and
+// `SimPoll` never wait, so whatever waits here sleeps a moment and moves the clock on.
+
+const STEP_NS: u64 = 20_000
+
+priv fn step() needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.sys.Clock.sleep(std.time.nanos(STEP_NS))
+    std.tasks.sleep(std.time.nanos(STEP_NS))?
+}
+
+priv fn cancelled() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "" } }
+
+layer SimStream: Stream needs { std.sys.Net } {
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, true)? }
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError } {
+        try { .Some(std.sys.Net.recv_upto(fd, mut into, max)?) } catch { e => if e.kind is .WouldBlock { .None } else { fail e } }
+    }
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        try { .Some(std.sys.Net.send_vectored2(fd, bytes, [])?) } catch { e => if e.kind is .WouldBlock { .None } else { fail e } }
+    }
+    fn finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn close(move fd: std.os.Fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+layer SimWait: Wait needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register_fd(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.modify_fd(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: std.os.BorrowedFd) fails { std.sys.IoError } { std.sys.Poll.deregister_fd(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let until_ns = std.sys.Clock.now() + (timeout_ns ?? 1_000_000_000)
+        loop {
+            let n = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+            if n > 0 || std.sys.Clock.now() >= until_ns { return n }
+            step() catch { std.tasks.Cancelled { .. } => return 0 }
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+/// In every test the proxy first has no file descriptor left, and then gets the `EINVAL` that macOS
+/// gives for a client that has already reset. Neither must end it.
+layer SimListener: Listener needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.sys.Net.local_port(listener)? == 1080 {
+            match failed.fetch_add(1, .AcqRel) {
+                0 => fail std.sys.IoError { kind: .Other { code: std.os.EMFILE }, path: "" },
+                1 => if std.os.target() is .MacOs { fail std.sys.IoError { kind: .Invalid, path: "" } },
+                _ => {},
+            }
+        }
+        accept_soon(listener)?
+    }
+}
+
+/// Accepts one client and then is no listener any more.
+layer LostListener: Listener needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let accepted: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if accepted.fetch_add(1, .AcqRel) > 0 { fail std.sys.IoError { kind: .Other { code: std.os.EBADF }, path: "" } }
+        accept_soon(listener)?
+    }
+}
+
+priv fn accept_soon(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => return fd,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                step() catch { std.tasks.Cancelled { .. } => fail cancelled() }
+            },
+        }
+    }
+}
+
+/// The internet of the tests. 192.0.2.1 and 2001:db8::1 are this host, 192.0.2.9 refuses, 10.0.0.0/8
+/// is not allowed, and there is nothing else.
+layer SimDial: Dial needs { std.sys.Net } {
+    fn dial(to: blood_netip.AddrPort) -> std.os.Fd fails { Error } {
+        let at = to.addr.text()
+        if at.starts_with("10.") { fail .NotAllowed }
+        if at == "192.0.2.9" { fail .Refused }
+        if at != "192.0.2.1" && at != "2001:db8::1" { fail .HostUnreachable }
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(to.port), .None) catch { std.sys.IoError { .. } => fail .Refused }
+    }
+}
+
+layer SimResolve: Resolve {
+    fn resolve(name: Name) -> Vec<blood_netip.Addr> fails { NotFound } {
+        let found: Vec<str> = match name.text() {
+            "echo.test" => ["192.0.2.1"],
+            "second.test" => ["192.0.2.9", "192.0.2.1"],
+            "eight.test" => ["192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.1"],
+            "nine.test" => ["192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.9", "192.0.2.1"],
+            "mixed.test" => ["192.0.2.9", "10.0.0.1", "192.0.2.1"],
+            _ => fail NotFound {},
+        }
+        [blood_netip.Addr.parse(s) catch { Malformed { .. } => fail NotFound {} } for s in found]
+    }
+}
+
+bundle SimHost = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.PoolTasks, SimStream, SimWait, SimListener, SimDial, SimResolve }
+
+/// Splits reads and writes and delays what is sent, by `seed`.
+priv fn rough_network(seed: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
+    std.sim.TapeCtrl.seed(seed)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, base_delay_ns: 10_000, max_jitter_ns: 50_000 })
+}
+
+priv fn read_all(fd: std.os.Fd) -> Vec<u8> needs { Stream, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match Stream.read(fd, mut rx, 4096)? {
+            .Some(0) => return rx.view_of().to_vec(),
+            .Some(_) => {},
+            .None => step() catch { std.tasks.Cancelled { .. } => fail cancelled() },
+        }
+    }
+}
+
+/// Answers every connection with all it sent, once it has ended.
+priv fn echo(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, Listener, Stream, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        let fd = Listener.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = read_all(fd)?
+        std.sys.Net.send(fd, got)?
+    }
+}
+
+/// What a test does with the proxy on port 1080. An echo server listens on port 7, and one that
+/// never answers on port 9.
+priv enum Client {
+    /// Sends these bytes, ends, and reads.
+    Raw(Vec<u8>)
+    /// Sends these bytes and reads, without ending.
+    Stall(Vec<u8>)
+    /// Sends one byte after the other until the connection is gone, but too few to be too long.
+    Trickle
+    /// Leaves with one tunnel open and another client in the middle of its handshake.
+    Leave
+    /// "ping" to `to`, with this package's client.
+    Ours { protocol: Protocol, login: Option<Login>, to: Target }
+}
+
+/// All that comes back, other bytes than text as `\xNN`. The servers are stopped after that.
+priv fn talk_to_proxy(config: Config, client: Client) -> str needs { std.sys.Net, std.sys.Clock, Dial, Listener, Connect, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError } {
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move front)
+    let back = std.sys.Net.listen(std.sys.SocketAddr.localhost(7), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move back)
+    let quiet = std.sys.Net.listen(std.sys.SocketAddr.localhost(9), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move quiet)
+    race_servers(front, back, config, client)
+}
+
+// No arm of this `race` may fail: compiler 0.0.26 then refuses some of the tests with `UseUninit`.
+priv fn race_servers(front: std.os.Fd, back: std.os.Fd, config: Config, client: Client) -> str needs { std.sys.Net, std.sys.Clock, Dial, Listener, Connect, Stream, Wait, std.tasks.Tasks } {
+    race {
+        ask(client)
+        both_servers(front, back, config)
+    }
+}
+
+priv fn both_servers(front: std.os.Fd, back: std.os.Fd, config: Config) -> str needs { std.sys.Net, std.sys.Clock, Listener, Connect, Stream, Wait, std.tasks.Tasks } {
+    try {
+        let _ = all {
+            serve(front, config)?
+            echo(back)?
+        }
+        "the servers ended"
+    } catch { std.sys.IoError { kind, .. } => "the servers failed: $kind" }
+}
+
+/// How a server with one client and `LostListener` ends. The time limit is for one that does not.
+priv fn lose_listener() -> str needs { std.sys.Net, Listener, Connect, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError } {
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move front)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(1080), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    serve_until_lost(front)
+}
+
+priv fn serve_until_lost(front: std.os.Fd) -> str needs { Listener, Connect, Stream, Wait, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(5000)) { serve(front, Config { access: .Open, connects: 2 })? }
+        "it just returned"
+    } catch {
+        std.tasks.Timeout { .. } => "it did not return",
+        std.sys.IoError { kind, .. } => if kind is .Other { code } && code == std.os.EBADF { "the listener is gone" } else { "$kind" },
+    }
+}
+
+priv fn proxy_at() -> blood_netip.AddrPort { blood_netip.AddrPort { addr: .V4(std.sys.Ipv4Addr.from_bits(0xc0000201)), port: 1080 } }
+
+priv fn ask(client: Client) -> str needs { std.sys.Net, std.sys.Clock, Dial, Stream, Wait, std.tasks.Tasks } {
+    try {
+        match client {
+            .Raw(bytes) => {
+                let fd = Dial.dial(proxy_at())?
+                defer std.sys.Net.close_quiet(move fd)
+                send_and_read(fd, bytes)?
+            },
+            .Stall(bytes) => {
+                let fd = Dial.dial(proxy_at())?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, bytes)?
+                visible(read_all(fd)?)
+            },
+            .Trickle => {
+                let fd = Dial.dial(proxy_at())?
+                defer std.sys.Net.close_quiet(move fd)
+                for _ in 0..HEAD_MAX / 2 {
+                    if (try std.sys.Net.send(fd, "C")).is_err() { return "gone" }
+                    step() catch { std.tasks.Cancelled { .. } => return "cancelled" }
+                }
+                "still there"
+            },
+            .Leave => {
+                let open = through(.Http, proxy_at(), .None, 1000, .Addr(blood_netip.AddrPort { addr: proxy_at().addr, port: 7 }))?
+                defer std.sys.Net.close_quiet(move open)
+                let half = Dial.dial(proxy_at())?
+                defer std.sys.Net.close_quiet(move half)
+                std.sys.Net.send(half, "CONNECT")?
+                for _ in 0..50 { step() catch { std.tasks.Cancelled { .. } => return "cancelled" } }
+                "left"
+            },
+            .Ours { protocol, login, to } => {
+                let fd = through(protocol, proxy_at(), login, 1000, to)?
+                defer std.sys.Net.close_quiet(move fd)
+                send_and_read(fd, "ping")?
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => "$kind",
+        e => "$e",
+    }
+}
+
+priv fn send_and_read(fd: std.os.Fd, bytes: [u8]) -> str needs { std.sys.Net, std.sys.Clock, Stream, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    std.sys.Net.send(fd, bytes)?
+    std.sys.Net.shutdown_write(fd)?
+    visible(read_all(fd)?)
+}
+
+priv fn visible(bs: [u8]) -> str {
+    let s = std.bytes.Bytes.new()
+    for c in bs {
+        if c >= ' ' && c < 127 { s.push_byte(c) } else {
+            s.push_str("\\x")
+            s.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+    s.to_str() ?? ""
+}
+
+/// What this package's client makes of a proxy that sends all of `reply` at once.
+priv fn ask_canned(protocol: Protocol, reply: [u8]) -> str needs { std.sys.Net, std.sys.Clock, Dial, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError, Malformed } {
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move front)
+    let (got, _) = all {
+        ask(.Ours { protocol, login: .None, to: Target.parse("echo.test:7")? })
+        answer_once(front, reply)?
+    }
+    got
+}
+
+/// What this package's client makes of a proxy whose HTTP reply grows by `piece` and never ends. In
+/// its 50 ms there are at most 2500 steps, so single bytes run out of time before they are too long.
+priv fn ask_endless(piece: str) -> str needs { std.sys.Net, std.sys.Clock, Dial, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError, Malformed } {
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move front)
+    let (got, _) = all {
+        ask_briefly(Target.parse("echo.test:7")?)
+        answer_endless(front, piece)?
+    }
+    got
+}
+
+priv fn ask_briefly(to: Target) -> str needs { std.sys.Net, Dial, Stream, Wait } {
+    try {
+        let fd = through(.Http, proxy_at(), .None, 50, to)?
+        std.sys.Net.close_quiet(move fd)
+        "connected"
+    } catch { e => "$e" }
+}
+
+priv fn answer_endless(listener: std.os.Fd, piece: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = accept_soon(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    while (try std.sys.Net.send(fd, piece)).is_ok() { step() catch { std.tasks.Cancelled { .. } => return } }
+}
+
+priv fn answer_once(listener: std.os.Fd, reply: [u8]) needs { std.sys.Net, std.sys.Clock, Stream, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = accept_soon(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, reply)?
+    std.sys.Net.shutdown_write(fd)?
+    let _ = read_all(fd)?
+}
+
+/// `Stream` whose `prepare` fails from the call after `good` on.
+layer PrepareFails(good: u64): Stream needs { Stream } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError } {
+        if calls.fetch_add(1, .AcqRel) >= good { fail cancelled() }
+        Stream.prepare(fd)?
+    }
+    ..
+}
+
+/// Counts the reads from `Flood`.
+shareable service Tally {
+    fn add();
+    fn total() -> u64;
+}
+
+layer Counter: Tally {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn add() { let _ = n.fetch_add(1, .AcqRel) }
+    fn total() -> u64 { n.load(.Acquire) }
+}
+
+/// A connection that always has bytes, and takes all it is given unless `stuck`.
+layer Flood(stuck: bool): Stream needs { Tally } {
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError } {
+        Tally.add()
+        for _ in 0..max { into.push_byte('x') }
+        .Some(max)
+    }
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } { if stuck { .None } else { .Some(bytes.len()) } }
+    fn finish(fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn close(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+}
+
+/// Reports the first tunnel twice in every round, as macOS does when it can both read and write, and
+/// fails after `rounds`.
+layer Rounds(rounds: u64): Wait needs { std.sys.Poll } {
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new(rounds)
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut p: std.sys.Poller, fd: std.os.BorrowedFd) fails { std.sys.IoError } {}
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if left.fetch_sub(1, .AcqRel) == 0 { fail cancelled() }
+        out.clear()
+        for raw in [0u64, 1] { out.push(std.sys.PollEvent { token: std.sys.Token { raw }, readable: true, writable: true, hangup: false, error: false }) }
+        2
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+    fn now() -> u64 { 0 }
+}
+
+/// Runs the loop with one tunnel until `Wait` fails.
+priv fn hold_one() needs { Stream, Wait } fails { std.sys.IoError } {
+    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move arrivals) { move a => arrival_drop(move a) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move jobs) { move j => job_drop(move j) }
+    let t = tunnel_new(std.os.from_raw(100), std.os.from_raw(101), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    match move arrivals.try_send(.Joined(move t)) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => arrival_drop(move item),
+        .Err(.Closed { item }) => arrival_drop(move item),
+    }
+    let p = Wait.open()?
+    defer { let _ = try Wait.close(mut p) }
+    hold(arrivals, jobs, std.sync.Atomic.new(1u64), Config { access: .Open }, mut p)?
+}
+
+/// A peer that sends `data`, whatever it is told, and then ends.
+layer Feed(move data: Vec<u8>): Stream {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError } {
+        let from = at.load(.Relaxed)
+        let n = std.num.min(max, data.len() - from)
+        into.push_bytes(data.view_of()[from..from + n])
+        at.store(from + n, .Relaxed)
+        .Some(n)
+    }
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } { .Some(bytes.len()) }
+    fn finish(fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn close(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+}
+
+/// One of `seeds`, with some of its bytes changed, dropped, doubled or added. Whole characters of
+/// more than one byte are added too: cut through, they trap where broken ones are only refused.
+priv fn mutated(seeds: Vec<Vec<u8>>, mut t: std.Tape) -> Vec<u8> {
+    let odd: [u8; 16] = [0, 1, 4, 5, 9, 10, 13, ' ', ':', '%', '[', 127, 128, 0xc3, 0xa9, 255]
+    let from = seeds[t.pick(seeds.len())].clone()
+    let out: Vec<u8> = []
+    let rate = 1 + t.pick(40)
+    for c in from {
+        match if t.pick(rate) == 0 { t.pick(6) } else { 6 } {
+            0 => {},
+            1 => out.push(t.pick(256).to_u8()),
+            2 => out.push(odd[t.pick(16)]),
+            3 => {
+                out.push(c)
+                out.push(c)
+            },
+            4 => {
+                out.push(c)
+                out.push(odd[t.pick(16)])
+            },
+            5 => {
+                out.push(c)
+                out.push(0xc3)
+                out.push(0xa9)
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+priv fn forget(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }

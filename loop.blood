@@ -1,0 +1,208 @@
+namespace blood_socks
+
+// The one task that holds every connection that waits: clients on their way through a handshake,
+// and tunnels. None of them takes a thread.
+
+/// What the other tasks hand to the loop.
+priv linear enum Arrival {
+    /// A client just accepted.
+    Client(std.os.Fd)
+    /// A client `Connect` made a connection for.
+    Joined(Tunnel)
+    /// A client to be told this and shown out.
+    Refused { client: std.os.Fd, why: Vec<u8> }
+}
+
+/// A client that waits for `Connect`.
+priv linear struct Job {
+    client: std.os.Fd
+    to: Target
+    socks: bool
+    // What the client sent behind its request.
+    early: std.bytes.Bytes
+    until_ns: u64
+}
+
+priv linear enum Held {
+    Guest(Guest)
+    Tunnel(Tunnel)
+}
+
+/// The token of the waker that announces an arrival, no slot's own.
+const WAKE: u64 = 1 << 62
+
+/// Between two looks for clients and tunnels whose time is up, at most.
+const TICK_NS: u64 = 250_000_000
+
+/// Holds every client that arrives until it is gone, and returns when cancelled, with all of them
+/// closed. `clients` goes down by one for each that is closed here.
+priv fn hold(arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, clients: std.sync.Atomic<u64>, config: Config, mut p: std.sys.Poller) needs { Stream, Wait } fails { std.sys.IoError } {
+    let held = Vec.new_linear<Option<Held>>()
+    defer Vec.drain_with(move held) { move slot => if move slot is .Some(h) { held_close(move h, clients) } }
+    let free: Vec<u64> = []
+    let due: Vec<u64> = []
+    // By slot, the round of its last turn.
+    let turned: Vec<u64> = []
+    let round: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = std.bytes.Bytes.with_capacity(CHUNK)
+    let idle_ns = config.idle_ms * 1_000_000
+    let handshake_ns = config.handshake_ms * 1_000_000
+    let tick_ns = std.num.clamp(std.num.min(idle_ns, handshake_ns) / 4, 1_000_000, TICK_NS)
+    let swept_ns = Wait.now()
+    // Asks the scope of this task: it ends when another task of the server fails, too.
+    while !std.tasks.scope_cancelled() {
+        // What is due again is not waited for: no event may ever announce it.
+        let _ = Wait.wait(mut p, mut events, .Some(if due.is_empty() { tick_ns } else { 0 }))?
+        let now_ns = Wait.now()
+        for e in events { if e.token.raw != WAKE { due.push(e.token.raw / 2) } }
+        loop {
+            match move arrivals.try_recv() {
+                .Ok(a) => due.push(slot_fill(mut held, mut free, held_new(move a, now_ns, handshake_ns), clients)),
+                .Err(_) => break,
+            }
+        }
+        round += 1
+        while turned.len() < held.len() { turned.push(0) }
+        let turns = std.mem.take(mut due)
+        for slot in turns {
+            // A busy tunnel is due again and has events too. Two turns for that would become three
+            // in the next round, and so on, while the others wait.
+            if turned[slot] == round { continue }
+            turned[slot] = round
+            let .Some(h) = std.mem.take(mut held[slot]) else { continue }
+            let kept = match move h {
+                .Guest(g) => guest_due(move g, slot, jobs, clients, config, mut p, now_ns),
+                .Tunnel(t) => tunnel_due(move t, slot, clients, mut p, mut scratch, mut due, now_ns),
+            }
+            match move kept {
+                .Some(h) => slot_put(mut held[slot], move h, clients),
+                .None => free.push(slot),
+            }
+        }
+        if now_ns - swept_ns < tick_ns { continue }
+        swept_ns = now_ns
+        for slot in 0..held.len() {
+            let .Some(h) = std.mem.take(mut held[slot]) else { continue }
+            if is_late(h, now_ns, idle_ns) {
+                held_close(move h, clients)
+                free.push(slot)
+            } else {
+                slot_put(mut held[slot], move h, clients)
+            }
+        }
+    }
+}
+
+priv fn held_new(move a: Arrival, now_ns: u64, handshake_ns: u64) -> Held {
+    match move a {
+        .Client(fd) => .Guest(guest_new(move fd, now_ns + handshake_ns)),
+        .Refused { client, why } => .Guest(guest_refused(move client, move why, now_ns)),
+        .Joined(t) => {
+            t.active_ns = now_ns
+            .Tunnel(move t)
+        },
+    }
+}
+
+priv fn is_late(h: Held, now_ns: u64, idle_ns: u64) -> bool {
+    match h {
+        .Guest(g) => now_ns >= g.until_ns,
+        .Tunnel(t) => now_ns - t.active_ns >= idle_ns,
+    }
+}
+
+priv fn held_close(move h: Held, clients: std.sync.Atomic<u64>) needs { Stream } {
+    match move h {
+        .Guest(g) => guest_close(move g),
+        .Tunnel(t) => tunnel_close(move t),
+    }
+    let _ = clients.fetch_sub(1, .AcqRel)
+}
+
+priv fn guest_close(move g: Guest) needs { Stream } {
+    let Guest { client, .. } = move g
+    Stream.close(move client)
+}
+
+/// A guest's turn; `.None` when the loop holds it no longer.
+priv fn guest_due(move g: Guest, slot: u64, jobs: std.sync.Channel<Job>, clients: std.sync.Atomic<u64>, config: Config, mut p: std.sys.Poller, now_ns: u64) -> Option<Held> needs { Stream, Wait } {
+    let turn = try {
+        let turn = guest_turn(mut g, config.access, now_ns)?
+        match turn {
+            .Waiting => guest_watch(mut g, mut p, slot)?,
+            .Ready(_) => watch(mut p, g.client.borrow(), 2 * slot, g.interest, std.sys.Interest.empty())?,
+            .Gone => {},
+        }
+        turn
+    } catch { std.sys.IoError { .. } => .Gone }
+    match turn {
+        .Waiting => .Some(.Guest(move g)),
+        .Gone => {
+            held_close(.Guest(move g), clients)
+            .None
+        },
+        .Ready(to) => {
+            let Guest { client, hello, .. } = move g
+            let early = std.bytes.Bytes.from_vec(hello.rx.view_of()[hello.at..].to_vec())
+            let job = Job { client, to: to.clone(), socks: hello.stage != .Http, early, until_ns: now_ns + config.handshake_ms * 1_000_000 }
+            match move jobs.try_send(move job) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => job_drop(move item),
+                .Err(.Closed { item }) => job_drop(move item),
+            }
+            .None
+        },
+    }
+}
+
+/// Only for when the server ends, so no one counts the client any more.
+priv fn job_drop(move j: Job) needs { Stream } {
+    let Job { client, .. } = move j
+    Stream.close(move client)
+}
+
+priv fn arrival_drop(move a: Arrival) needs { Stream } {
+    match move a {
+        .Client(fd) => Stream.close(move fd),
+        .Joined(t) => tunnel_close(move t),
+        .Refused { client, .. } => Stream.close(move client),
+    }
+}
+
+/// A tunnel's turn; `.None` when it has ended.
+priv fn tunnel_due(move t: Tunnel, slot: u64, clients: std.sync.Atomic<u64>, mut p: std.sys.Poller, mut scratch: std.bytes.Bytes, mut due: Vec<u64>, now_ns: u64) -> Option<Held> needs { Stream, Wait } {
+    let turn = try {
+        let turn = tunnel_turn(mut t, mut scratch, now_ns)?
+        if turn != .Done { tunnel_watch(mut t, mut p, slot)? }
+        turn
+    } catch { std.sys.IoError { .. } => Turn.Done }
+    if turn == .Done {
+        held_close(.Tunnel(move t), clients)
+        return .None
+    }
+    if turn == .More { due.push(slot) }
+    .Some(.Tunnel(move t))
+}
+
+/// Puts `h` into the empty slot it was taken from.
+priv fn slot_put(mut slot: Option<Held>, move h: Held, clients: std.sync.Atomic<u64>) needs { Stream } {
+    match move std.mem.replace(mut slot, .Some(move h)) {
+        .Some(old) => held_close(move old, clients),
+        .None => {},
+    }
+}
+
+/// Finds a slot for `h` and returns it.
+priv fn slot_fill(mut held: Vec<Option<Held>>, mut free: Vec<u64>, move h: Held, clients: std.sync.Atomic<u64>) -> u64 needs { Stream } {
+    match try free.pop() {
+        .Ok(slot) => {
+            slot_put(mut held[slot], move h, clients)
+            slot
+        },
+        .Err(_) => {
+            held.push_linear(.Some(move h))
+            held.len() - 1
+        },
+    }
+}

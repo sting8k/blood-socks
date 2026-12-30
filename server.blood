@@ -1,0 +1,144 @@
+namespace blood_socks
+
+/// How a server behaves. `access` has no default on purpose.
+pub struct Config {
+    pub access: Access
+    /// How many clients it holds, from the moment they are accepted; more wait to be accepted.
+    /// With its tunnel open, each takes two of the file descriptors the process may have.
+    pub max_clients: u64 = 1000
+    /// How many `Connect` calls run at once. Each takes a thread; nothing else a client does
+    /// takes one.
+    pub connects: u64 = 32
+    /// The most time a client has to say what it wants, and the most it then waits for one of the
+    /// `connects`.
+    pub handshake_ms: u64 = 10_000
+    /// A tunnel that moves nothing in either direction for this long is closed.
+    pub idle_ms: u64 = 300_000
+}
+
+/// Serves SOCKS5 and HTTP CONNECT on one listener; the first byte a client sends tells which.
+///
+/// It returns only when the listener is gone or the task it runs in is cancelled. Either way every
+/// connection it holds is closed first, open tunnels included. `listener` stays open.
+pub fn serve(listener: std.os.Fd, config: Config) needs { Listener, Connect, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError } {
+    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move arrivals) { move a => arrival_drop(move a) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move jobs) { move j => job_drop(move j) }
+    // The loop makes the waker, since it owns the poller, and hands it out here.
+    let wakers: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move wakers) { move w => w.release() }
+    let clients = std.sync.Atomic.new(0u64)
+    let _ = all {
+        loop_task(arrivals, jobs, wakers, clients, config)?
+        other_tasks(listener, arrivals, jobs, wakers, clients, config)?
+    }
+}
+
+priv fn loop_task(arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, wakers: std.sync.Channel<std.sys.Waker>, clients: std.sync.Atomic<u64>, config: Config) needs { Stream, Wait } fails { std.sys.IoError } {
+    let p = Wait.open()?
+    // The server is over, and how it ended matters more than this.
+    defer { let _ = try Wait.close(mut p) }
+    match move wakers.try_send(p.waker(std.sys.Token { raw: WAKE })?) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => item.release(),
+        .Err(.Closed { item }) => item.release(),
+    }
+    hold(arrivals, jobs, clients, config, mut p)?
+}
+
+priv fn other_tasks(listener: std.os.Fd, arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, wakers: std.sync.Channel<std.sys.Waker>, clients: std.sync.Atomic<u64>, config: Config) needs { Listener, Connect, Stream, Wait, std.tasks.Tasks } fails { std.sys.IoError } {
+    let waker = wakers.recv() catch { std.sync.ChannelClosed { .. } => return }
+    defer waker.release()
+    let _ = all {
+        accept_clients(listener, arrivals, waker, clients, config.max_clients)?
+        std.tasks.for_n_bounded(config.connects, config.connects) { _ => connect_clients(jobs, arrivals, waker) }
+    }
+}
+
+priv fn accept_clients(listener: std.os.Fd, arrivals: std.sync.Channel<Arrival>, waker: std.sys.Waker, clients: std.sync.Atomic<u64>, max_clients: u64) needs { Listener, Stream, std.tasks.Tasks } fails { std.sys.IoError } {
+    while !std.tasks.scope_cancelled() {
+        if clients.load(.Acquire) >= max_clients {
+            pause(20)
+            continue
+        }
+        match move (try Listener.accept(listener)) {
+            .Ok(fd) => {
+                let _ = clients.fetch_add(1, .AcqRel)
+                try {
+                    Stream.prepare(fd)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        Stream.close(move fd)
+                        let _ = clients.fetch_sub(1, .AcqRel)
+                        continue
+                    },
+                }
+                arrive(arrivals, waker, .Client(move fd))
+            },
+            .Err(e) => {
+                // A client that hung up early passes, and so does a lack of file descriptors:
+                // open tunnels go on, and give some back when they end.
+                if listener_is_gone(e.kind) { fail e }
+                // Anyone can cause the first kind as often as they like, so it must cost others
+                // little. The pause is for a socket that never listened, which fails the same way.
+                pause(if e.kind is .Invalid { 1 } else { 20 })
+            },
+        }
+    }
+}
+
+/// `EINVAL` says so on Linux. On macOS a client that has already reset causes it, any number of
+/// times in a row, and a listener that is gone gives `EBADF`.
+priv fn listener_is_gone(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Invalid => !(std.os.target() is .MacOs),
+        .Other { code } => code == std.os.EBADF || code == std.os.ENOTSOCK,
+        _ => false,
+    }
+}
+
+/// Ends early when cancelled, which the caller's loop looks for itself.
+priv fn pause(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+}
+
+priv fn arrive(arrivals: std.sync.Channel<Arrival>, waker: std.sys.Waker, move a: Arrival) needs { Stream } {
+    match move arrivals.try_send(move a) {
+        .Ok(_) => waker.wake(),
+        .Err(.Full { item }) => arrival_drop(move item),
+        .Err(.Closed { item }) => arrival_drop(move item),
+    }
+}
+
+/// Makes one connection after the other for clients that said where they want to go.
+priv fn connect_clients(jobs: std.sync.Channel<Job>, arrivals: std.sync.Channel<Arrival>, waker: std.sys.Waker) needs { Connect, Stream, Wait } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        arrive(arrivals, waker, connect_client(move job))
+    }
+}
+
+priv fn connect_client(move job: Job) -> Arrival needs { Connect, Stream, Wait } {
+    let Job { client, to, socks, early, until_ns } = move job
+    match move (try reach(to, until_ns)) {
+        .Ok(server) => {
+            // The client gets its reply through the tunnel, ahead of all else.
+            let down = std.bytes.Bytes.new()
+            if socks { down.push_bytes(socks5_reply(0)) } else { down.push_str("HTTP/1.1 200 Connection established\r\n\r\n") }
+            .Joined(tunnel_new(move client, move server, move early, move down))
+        },
+        .Err(e) => .Refused {
+            client,
+            why: if socks { socks5_reply(socks5_code(e)).to_vec() } else { std.bytes.of_str(http_refusal(http_code(e))) },
+        },
+    }
+}
+
+priv fn reach(to: Target, until_ns: u64) -> std.os.Fd needs { Connect, Stream, Wait } fails { Error } {
+    if Wait.now() >= until_ns { fail .TimedOut }
+    let server = Connect.connect(to)?
+    errdefer Stream.close(move server)
+    Stream.prepare(server) catch { std.sys.IoError { .. } => fail .Failed }
+    server
+}

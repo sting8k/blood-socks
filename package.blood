@@ -1,0 +1,16 @@
+/// `blood_socks`: SOCKS5 and HTTP CONNECT proxies, client and server. It opens no socket and
+/// looks up no name itself: the caller supplies both through the services in `services.blood`.
+/// `.Net` must never be added to `caps`, since it would let the package reach the host's DNS.
+Package {
+    name: "blood_socks"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    test_caps: [.Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep {
+            name: "blood_netip"
+            source: .Git { url: "https://github.com/sting8k/blood-netip.git", tag: "v0.1.0" }
+            caps: []
+        }
+    ]
+}

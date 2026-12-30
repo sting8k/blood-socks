@@ -1,0 +1,46 @@
+namespace blood_socks
+
+/// What a client has sent to the server so far, up to the end of its request.
+priv struct Hello {
+    rx: std.bytes.Bytes
+    // Where the part that is not used yet begins.
+    at: u64
+    stage: Stage
+}
+
+/// What the client has to send next.
+@derive(Copy, Eq)
+priv enum Stage { First, Socks5Login, Socks5Request, Http }
+
+/// What to do about a client.
+priv enum Step {
+    /// Read more.
+    More
+    /// Send this, then go on.
+    Say(Vec<u8>)
+    /// It asked for this. What it sent after that is in `rx`, from `at` on.
+    Ready(Target)
+    /// Send this and hang up.
+    Refuse(Vec<u8>)
+    /// Hang up.
+    Drop
+}
+
+/// Takes the next step of either protocol with the bytes there are. It needs nothing else, so it
+/// never waits. A client that sends a first byte of neither gets no answer.
+priv fn hello_step(mut h: Hello, access: Access) -> Step {
+    if h.stage == .First {
+        if h.rx.is_empty() { return .More }
+        let first = h.rx.view_of()[0]
+        if first == 5 { return socks5_methods(mut h, access) }
+        if first < 'A' || first > 'Z' { return .Drop }
+        h.stage = .Http
+    }
+    match h.stage {
+        .Socks5Login => socks5_login(mut h, access),
+        .Socks5Request => socks5_request(mut h),
+        .Http | .First => http_request(mut h, access),
+    }
+}
+
+priv fn has(bs: [u8], c: u8) -> bool { std.bytes.find_byte(bs, 0, bs.len(), c) < bs.len() }

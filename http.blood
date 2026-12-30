@@ -1,0 +1,157 @@
+namespace blood_socks
+
+// HTTP CONNECT (RFC 9110, 9.3.6) with Basic logins (RFC 7617).
+
+/// The longest request or reply head either side takes.
+const HEAD_MAX: u64 = 8192
+
+/// Connects through an HTTP proxy with `CONNECT`; the proxy looks names up. `limit_ms` bounds the
+/// exchange with the proxy. The login is sent in the clear, as everything to such a proxy is.
+pub layer Connect.Http(proxy: blood_netip.AddrPort, move login: Option<Login>, limit_ms: u64): Connect needs { Dial, Stream, Wait } {
+    fn connect(to: Target) -> std.os.Fd fails { Error } {
+        through(.Http, proxy, login, limit_ms, to)?
+    }
+}
+
+priv fn http_ask(mut t: Talk, fd: std.os.Fd, to: Target, login: Option<Login>) needs { Stream, Wait } fails { std.sys.IoError, Error } {
+    // Neither a target nor base64 text can hold a line end, so neither can add a header.
+    let m = "CONNECT $to HTTP/1.1\r\nHost: $to\r\n"
+    if login is .Some(l) {
+        let pair = "${l.user}:"
+        pair.push(l.password.expose())
+        m.push("Proxy-Authorization: Basic ${std.enc.base64_str(pair, .Standard)}\r\n")
+    }
+    m.push("\r\n")
+    talk_send(mut t, fd, m)?
+    let .Some(end) = http_head(mut t, fd)? else { fail .BadProxy }
+    let head = t.rx.view_of()[..end]
+    // "HTTP/1.1 200"
+    if head.len() < 12 || !head.starts_with(b"HTTP/1.") || head[8] != ' ' { fail .BadProxy }
+    if head[9] == '2' { return }
+    fail match http_status(head[9..12]) {
+        403 => Error.NotAllowed,
+        407 => Error.LoginRefused,
+        504 => Error.TimedOut,
+        502 | 503 => Error.HostUnreachable,
+        _ => Error.Failed,
+    }
+}
+
+priv fn http_status(digits: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in digits { n = n * 10 + (c & 15).to_u64() }
+    n
+}
+
+/// Reads a whole reply head and returns its length, the empty line included, or `.None` when it is
+/// longer than `HEAD_MAX`. It reads one byte at a time: the next one after the head already
+/// belongs to the tunnel.
+priv fn http_head(mut t: Talk, fd: std.os.Fd) -> Option<u64> needs { Stream, Wait } fails { std.sys.IoError } {
+    loop {
+        let n = t.rx.len()
+        if t.rx.view_of().ends_with(b"\r\n\r\n") { return .Some(n) }
+        if n >= HEAD_MAX { return .None }
+        talk_fill(mut t, fd, 1)?
+    }
+}
+
+/// The whole request of a client.
+priv fn http_request(mut h: Hello, access: Access) -> Step {
+    let b = h.rx.view_of()
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+    if end == b.len() && end < HEAD_MAX { return .More }
+    if end >= HEAD_MAX { return .Refuse(std.bytes.of_str(http_refusal(431))) }
+    match http_target(b[..end], access) {
+        .Ok(to) => {
+            h.at = end + 4
+            .Ready(to)
+        },
+        .Err(status) => .Refuse(std.bytes.of_str(http_refusal(status))),
+    }
+}
+
+/// The target of a CONNECT request, or the status that refuses it. `head` is without its last two
+/// line ends. It stays bytes: a client can send any, and a cut through a character would trap.
+priv fn http_target(head: [u8], access: Access) -> Result<Target, u16> {
+    let login: Option<Vec<u8>> = .None
+    let body = false
+    let first = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let at = first
+    while at < head.len() {
+        let end = std.bytes.find(head, at + 2, head.len(), b"\r\n")
+        let line = head[at + 2..end]
+        at = end
+        for c in line { if (c < ' ' && c != '\t') || c == 127 { return .Err(400) } }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { return .Err(400) }
+        let name = line[..colon]
+        // A space before the colon, or a line that continues the one before, is how two readers
+        // come to disagree about what a header says.
+        if name.is_empty() || has(name, ' ') || has(name, '\t') { return .Err(400) }
+        let value = trim(line[colon + 1..])
+        if is_word(name, "proxy-authorization") {
+            if login.is_some() { return .Err(400) }
+            login = .Some(basic(value))
+        }
+        if is_word(name, "transfer-encoding") || (is_word(name, "content-length") && !is_word(value, "0")) { body = true }
+    }
+    if access is .Password(logins) {
+        let bytes = login ?? []
+        let pair = bytes.view_of()
+        let colon = std.bytes.find_byte(pair, 0, pair.len(), ':')
+        if colon == pair.len() || !admits(logins, pair[..colon], pair[colon + 1..]) { return .Err(407) }
+    }
+    let line = head[..first]
+    let method_end = std.bytes.find_byte(line, 0, first, ' ')
+    if method_end == first { return .Err(400) }
+    let target_end = std.bytes.find_byte(line, method_end + 1, first, ' ')
+    if target_end == first { return .Err(400) }
+    let version = line[target_end + 1..]
+    if !(std.bytes.eq(version, b"HTTP/1.1") || std.bytes.eq(version, b"HTTP/1.0")) { return .Err(400) }
+    if !std.bytes.eq(line[..method_end], b"CONNECT") { return .Err(405) }
+    // A CONNECT has no body, and whatever follows the head goes to the target.
+    if body { return .Err(400) }
+    let text = std.bytes.to_str_ascii(line[method_end + 1..target_end]) catch { Malformed { .. } => return .Err(400) }
+    let to = Target.parse(text) catch { Malformed { .. } => return .Err(400) }
+    if has_zone(to) { .Err(400) } else { .Ok(to) }
+}
+
+/// `s` without the spaces and tabs around it.
+priv fn trim(s: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && (s[from] == ' ' || s[from] == '\t') { from += 1 }
+    while to > from && (s[to - 1] == ' ' || s[to - 1] == '\t') { to -= 1 }
+    s[from..to]
+}
+
+/// Whether `s` is `word` in any case.
+priv fn is_word(s: [u8], word: str) -> bool { std.bytes.eq_ignore_ascii_case(s, 0, s.len(), word) }
+
+/// The `user:password` in a Basic login, empty if it is anything else.
+priv fn basic(value: [u8]) -> Vec<u8> {
+    if value.len() < 6 || !is_word(value[..6], "basic ") { return [] }
+    std.enc.base64_decode_vec(trim(value[6..]), .Standard) catch { Malformed { .. } => [] }
+}
+
+priv fn http_refusal(status: u16) -> str {
+    let (reason, header) = match status {
+        403 => ("Forbidden", ""),
+        405 => ("Method Not Allowed", "Allow: CONNECT\r\n"),
+        407 => ("Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"proxy\"\r\n"),
+        431 => ("Request Header Fields Too Large", ""),
+        502 => ("Bad Gateway", ""),
+        504 => ("Gateway Timeout", ""),
+        _ => ("Bad Request", ""),
+    }
+    "HTTP/1.1 $status $reason\r\n${header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn http_code(e: Error) -> u16 {
+    match e {
+        .NotAllowed => 403,
+        .TimedOut => 504,
+        .BadTarget => 400,
+        .NetworkUnreachable | .HostUnreachable | .Refused | .LoginRefused | .BadProxy | .Failed => 502,
+    }
+}

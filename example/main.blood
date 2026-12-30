@@ -1,0 +1,88 @@
+namespace socks_example
+
+const USAGE: str = """
+    proxy ADDRESS:PORT (open | USER:PASSWORD) [--private]
+    get (socks5 | http) PROXY:PORT TARGET:PORT [USER:PASSWORD]
+
+    `proxy` serves SOCKS5 and HTTP CONNECT; --private also allows private and local targets.
+    `get` fetches / from TARGET with HTTP through a proxy.
+
+    """
+
+@derive(Copy)
+struct Usage {}
+
+priv fn login_of(s: str) -> blood_socks.Login fails { Usage } {
+    let colon = s.find(":") catch { NotFound { .. } => fail Usage {} }
+    blood_socks.Login.new(s[..colon], s[colon + 1..]) catch { e => fail Usage {} }
+}
+
+priv fn address(s: str) -> blood_netip.AddrPort fails { Usage } {
+    blood_netip.AddrPort.parse(s) catch { Malformed { .. } => fail Usage {} }
+}
+
+/// Serves until the process is stopped.
+priv fn proxy(at: std.sys.SocketAddr, config: blood_socks.Config, private: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("listening on port ${std.sys.Net.local_port(listener)?}\n")?
+    provide { NetStream, NetWait, NetListener, NetDial(private), HostResolve, blood_socks.Connect.Direct } {
+        blood_socks.serve(listener, config)?
+    }
+}
+
+/// Prints what `to` answers to a request for `/`.
+priv fn get(to: blood_socks.Target) needs { std.sys.Net, std.sys.Stdio, blood_socks.Connect } fails { std.sys.IoError, blood_socks.Error } {
+    let fd = blood_socks.Connect.connect(to)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    std.sys.Net.send(fd, "GET / HTTP/1.0\r\nHost: $to\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 {
+        std.sys.Stdio.write_out(rx)?
+        rx.clear()
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Usage, std.sys.IoError, blood_socks.Error } {
+    if args.len() < 3 { fail Usage {} }
+    if args[0] == "proxy" {
+        let access: blood_socks.Access = if args[2] == "open" { .Open } else { .Password([login_of(args[2])?]) }
+        let at = address(args[1])?.to_socket_addr() catch { _ => fail Usage {} }
+        return proxy(at, blood_socks.Config { access }, args.contains("--private"))?
+    }
+    if args[0] != "get" || args.len() < 4 { fail Usage {} }
+    let at = address(args[2])?
+    let to = blood_socks.Target.parse(args[3]) catch { Malformed { .. } => fail Usage {} }
+    let login: Option<blood_socks.Login> = if args.len() > 4 { .Some(login_of(args[4])?) } else { .None }
+    // No `Resolve` here: a name can only go to the proxy.
+    provide { NetStream, NetWait, NetDial(true) } {
+        if args[1] == "socks5" {
+            provide { blood_socks.Connect.Socks5(at, move login, 10_000) } { get(to)? }
+        } else {
+            provide { blood_socks.Connect.Http(at, move login, 10_000) } { get(to)? }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Usage { .. } => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$kind $path")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                1
+            },
+        }
+    }
+}

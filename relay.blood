@@ -1,0 +1,123 @@
+namespace blood_socks
+
+/// The most one tunnel holds in each direction, and the most it moves before others get a turn.
+const CHUNK: u64 = 65536
+const TURN: u64 = 8
+
+/// One direction of a tunnel.
+priv struct Pipe {
+    // Read but not yet written, from `at` on. Nothing more is read until it is empty, which is
+    // what bounds the memory a slow reader can cost.
+    pending: std.bytes.Bytes
+    at: u64
+    ended: bool
+    finished: bool
+}
+
+/// Two connections joined to each other.
+priv linear struct Tunnel {
+    client: std.os.Fd
+    server: std.os.Fd
+    up: Pipe
+    down: Pipe
+    active_ns: u64
+    client_interest: std.sys.Interest
+    server_interest: std.sys.Interest
+}
+
+/// What the end of a turn leaves to do.
+@derive(Copy, Eq)
+priv enum Turn { Waiting, More, Done }
+
+/// Joins two connections. `up` was read from the client and has yet to reach the server; `down`
+/// has yet to reach the client.
+priv fn tunnel_new(move client: std.os.Fd, move server: std.os.Fd, move up: std.bytes.Bytes, move down: std.bytes.Bytes) -> Tunnel {
+    Tunnel {
+        client,
+        server,
+        up: Pipe { pending: up, at: 0, ended: false, finished: false },
+        down: Pipe { pending: down, at: 0, ended: false, finished: false },
+        active_ns: 0,
+        client_interest: std.sys.Interest.empty(),
+        server_interest: std.sys.Interest.empty(),
+    }
+}
+
+priv fn tunnel_close(move t: Tunnel) needs { Stream } {
+    let Tunnel { client, server, .. } = move t
+    Stream.close(move client)
+    Stream.close(move server)
+}
+
+/// Moves what it can from `from` to `to` without waiting. Returns whether it stopped only to let
+/// others have a turn; `moved` is set when any byte went through.
+priv fn pump(from: std.os.Fd, to: std.os.Fd, mut p: Pipe, mut scratch: std.bytes.Bytes, mut moved: bool) -> bool needs { Stream } fails { std.sys.IoError } {
+    for _ in 0..TURN {
+        while p.at < p.pending.len() {
+            let .Some(n) = Stream.write(to, p.pending.view_of()[p.at..])? else { return false }
+            p.at += n
+            moved = true
+        }
+        if p.at > 0 {
+            p.pending = std.bytes.Bytes.new()
+            p.at = 0
+        }
+        if p.ended {
+            if !p.finished {
+                Stream.finish(to)?
+                p.finished = true
+            }
+            return false
+        }
+        scratch.clear()
+        let .Some(n) = Stream.read(from, mut scratch, CHUNK)? else { return false }
+        moved = true
+        if n == 0 {
+            p.ended = true
+        } else {
+            let sent = Stream.write(to, scratch)? ?? 0
+            if sent < n { p.pending.push_bytes(scratch.view_of()[sent..]) }
+        }
+    }
+    true
+}
+
+priv fn tunnel_turn(mut t: Tunnel, mut scratch: std.bytes.Bytes, now_ns: u64) -> Turn needs { Stream } fails { std.sys.IoError } {
+    let moved = false
+    let up = pump(t.client, t.server, mut t.up, mut scratch, mut moved)?
+    let down = pump(t.server, t.client, mut t.down, mut scratch, mut moved)?
+    if moved { t.active_ns = now_ns }
+    if t.up.finished && t.down.finished { return .Done }
+    if up || down { .More } else { .Waiting }
+}
+
+/// What to wait for on the side that `inward` reads from and `outward` writes to. A side that has
+/// ended is not watched for reading, or it would wake the loop forever.
+priv fn interest_of(inward: Pipe, outward: Pipe) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if !inward.ended && inward.pending.is_empty() { i = i.with(.Readable) }
+    if !outward.pending.is_empty() { i = i.with(.Writable) }
+    i
+}
+
+priv fn watch(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: u64, old: std.sys.Interest, new: std.sys.Interest) needs { Wait } fails { std.sys.IoError } {
+    if old == new { return }
+    if new.is_empty() {
+        Wait.deregister(mut p, fd)?
+    } else if old.is_empty() {
+        Wait.register(mut p, fd, std.sys.Token { raw: token }, new)?
+    } else {
+        Wait.modify(mut p, fd, std.sys.Token { raw: token }, new)?
+    }
+}
+
+/// Tells `p` what the tunnel in `slot` waits for. Its two sides have the tokens `2 * slot` and
+/// `2 * slot + 1`.
+priv fn tunnel_watch(mut t: Tunnel, mut p: std.sys.Poller, slot: u64) needs { Wait } fails { std.sys.IoError } {
+    let client = interest_of(t.up, t.down)
+    let server = interest_of(t.down, t.up)
+    watch(mut p, t.client.borrow(), 2 * slot, t.client_interest, client)?
+    t.client_interest = client
+    watch(mut p, t.server.borrow(), 2 * slot + 1, t.server_interest, server)?
+    t.server_interest = server
+}

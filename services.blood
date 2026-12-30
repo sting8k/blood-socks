@@ -1,0 +1,108 @@
+namespace blood_socks
+
+/// Why a connection could not be made. The server turns it into a SOCKS5 or HTTP reply, and the
+/// client layers turn such a reply back into it.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Policy forbids this target.
+    NotAllowed
+    NetworkUnreachable
+    /// The host does not answer, or its name has no address.
+    HostUnreachable
+    Refused
+    TimedOut
+    /// The proxy cannot take this kind of target, such as an IPv6 address with a zone.
+    BadTarget
+    /// The proxy wants a login we did not give, or refuses the one we gave.
+    LoginRefused
+    /// What answered does not speak the proxy protocol.
+    BadProxy
+    Failed
+}
+
+/// Opens connections. It only ever sees an address, never a name, so this is the place to decide
+/// which destinations are allowed (`fail .NotAllowed`): a name was looked up before, and an
+/// IPv4-mapped address arrives as plain IPv4. It must
+/// limit its own time.
+pub shareable service Dial {
+    fn dial(to: blood_netip.AddrPort) -> std.os.Fd from {} fails { Error };
+}
+
+/// Looks names up, best address first. The package has no other way to do so.
+pub shareable service Resolve {
+    fn resolve(name: Name) -> Vec<blood_netip.Addr> fails { NotFound };
+}
+
+/// Moves the bytes of the connections `Dial` and `Listener` hand out.
+pub shareable service Stream {
+    /// Called on each connection before any other function: makes it non-blocking. If it
+    /// did not, one silent peer would hold up every tunnel. It may be called again.
+    fn prepare(fd: std.os.Fd) fails { std.sys.IoError };
+    /// Appends up to `max` bytes to `into` and returns how many, 0 once the peer has ended, or
+    /// `.None` when nothing has arrived. Bytes held back, as by TLS, count as arrived: after
+    /// `.None` the package waits for the socket itself.
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError };
+    /// Writes some of `bytes`, which is not empty, and returns how many, or `.None` when there is
+    /// no room.
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Option<u64> fails { std.sys.IoError };
+    /// Ends our side; the peer can still send.
+    fn finish(fd: std.os.Fd) fails { std.sys.IoError };
+    fn close(move fd: std.os.Fd);
+}
+
+/// Waits for many connections at once, and tells the time. Each function does what the one of
+/// the same name in `std.sys.Poll` or `std.sys.Clock` does.
+pub shareable service Wait {
+    fn open() -> std.sys.Poller fails { std.sys.IoError };
+    fn register(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn modify(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn deregister(mut p: std.sys.Poller, fd: std.os.BorrowedFd) fails { std.sys.IoError };
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError };
+    fn now() -> u64;
+}
+
+/// Accepts the connections of a server, and waits until there is one.
+/// `EBADF`, `ENOTSOCK` and, except on macOS, `EINVAL` mean that the listener is gone and end the
+/// server. After any other error it tries again.
+pub shareable service Listener {
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError };
+}
+
+/// Makes the connection a client asked for, directly or through another proxy.
+pub shareable service Connect {
+    fn connect(to: Target) -> std.os.Fd from {} fails { Error };
+}
+
+/// The most addresses of one name that `Connect.Direct` tries.
+const MAX_TRIES: u64 = 8
+
+/// Connects from here: looks a name up with `Resolve`, then tries its first eight addresses in
+/// order. The first that `Dial` does not allow ends the search, so that a name with several
+/// addresses is no way around its rules. One name can take eight times as long as `Dial` allows.
+pub layer Connect.Direct: Connect needs { Dial, Resolve } {
+    fn connect(to: Target) -> std.os.Fd fails { Error } {
+        match to {
+            .Addr(addr) => Dial.dial(plain(addr))?,
+            .Name { name, port } => {
+                let addrs = Resolve.resolve(name) catch { NotFound { .. } => fail .HostUnreachable }
+                let last: Error = .HostUnreachable
+                for addr in addrs.view_of()[..std.num.min(addrs.len(), MAX_TRIES)] {
+                    match move (try Dial.dial(plain(blood_netip.AddrPort { addr, port }))) {
+                        .Ok(fd) => return fd,
+                        .Err(e) => {
+                            if e == .NotAllowed { fail e }
+                            last = e
+                        },
+                    }
+                }
+                fail last
+            },
+        }
+    }
+}
+
+/// An IPv4-mapped address as the IPv4 one it is, so that a rule for IPv4 cannot miss it.
+priv fn plain(a: blood_netip.AddrPort) -> blood_netip.AddrPort {
+    blood_netip.AddrPort { addr: a.addr.unmap(), port: a.port }
+}

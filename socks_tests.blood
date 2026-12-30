@@ -1,0 +1,283 @@
+namespace blood_socks
+
+test "both protocols reach every kind of target with a login" (seed: u64) {
+    provide { SimHost, Connect.Direct } {
+        rough_network(seed)
+        let ada = Login.new("ada", "s3cret")?
+        let bob = Login.new("bob", "hunter2")?
+        for protocol in [Protocol.Socks5, Protocol.Http] {
+            for host in ["192.0.2.1", "2001:db8::1", "::ffff:192.0.2.1", "echo.test"] {
+                let config = Config { access: .Password([ada.clone(), bob.clone()]), connects: 2 }
+                let got = talk_to_proxy(config, .Ours { protocol, login: .Some(bob.clone()), to: Target.from_host(host, 7)? })?
+                assert got == "ping"
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "a wrong or missing login is refused, and a password never prints" {
+    provide { SimHost, Connect.Direct } {
+        let bob = Login.new("bob", "hunter2")?
+        assert !"$bob".contains("hunter2")
+        for protocol in [Protocol.Socks5, Protocol.Http] {
+            for login in [Option<Login>.None, .Some(Login.new("bob", "hunter")?), .Some(Login.new("ada", "hunter2")?)] {
+                let config = Config { access: .Password([bob.clone()]), connects: 2 }
+                assert talk_to_proxy(config, .Ours { protocol, login: login.clone(), to: Target.parse("echo.test:7")? })? == "Error.LoginRefused"
+            }
+        }
+    }
+}
+
+const HTTP_OK: str = "HTTP/1.1 200 Connection established\\x0d\\x0a\\x0d\\x0a"
+const SOCKS_OK: str = "\\x05\\x00\\x05\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"
+
+test "all that follows a request goes to the target, however much" (seed: u64) {
+    provide { SimHost, Connect.Direct } {
+        rough_network(seed)
+        // More than the relay holds, so that it must stop reading and go on.
+        let load = "early-data".repeat(20_000)
+        let http = std.bytes.of_str("CONNECT echo.test:7 HTTP/1.1\r\n\r\n$load")
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(http))? == "$HTTP_OK$load"
+        let socks = b"\x05\x01\x00\x05\x01\x00\x01\xc0\x00\x02\x01\x00\x07".to_vec()
+        for c in std.bytes.of_str(load) { socks.push(c) }
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(socks))? == "$SOCKS_OK$load"
+    }
+}
+
+test "all that follows a proxy's reply is left to the caller" {
+    provide { SimHost } {
+        assert ask_canned(.Http, "HTTP/1.1 200 OK\r\nVia: x\r\n\r\nhello")? == "hello"
+        assert ask_canned(.Socks5, b"\x05\x00\x05\x00\x00\x03\x02ab\x00\x07hello")? == "hello"
+    }
+}
+
+test "SOCKS5 refuses with the code for the reason" {
+    provide { SimHost, Connect.Direct } {
+        let cases: [([u8; 10], str); 7] = [
+            (b"\x05\x02\x00\x01\xc0\x00\x02\x01\x00\x07", "07"),
+            (b"\x05\x03\x00\x01\xc0\x00\x02\x01\x00\x07", "07"),
+            (b"\x05\x01\x00\x09\xc0\x00\x02\x01\x00\x07", "08"),
+            (b"\x05\x01\x00\x01\x0a\x00\x00\x01\x00\x07", "02"),
+            (b"\x05\x01\x00\x01\xc0\x00\x02\x09\x00\x07", "05"),
+            (b"\x05\x01\x00\x03\x03a.b\x00\x07", "04"),
+            (b"\x05\x01\x00\x03\x03a b\x00\x07", "08"),
+        ]
+        for (request, code) in cases {
+            let all = b"\x05\x01\x00".to_vec()
+            for c in request { all.push(c) }
+            assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(all))? == "\\x05\\x00\\x05\\x$code\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"
+        }
+    }
+}
+
+test "our client sends no address with a zone" {
+    provide { SimHost, Connect.Direct } {
+        for protocol in [Protocol.Socks5, Protocol.Http] {
+            match move (try through(protocol, proxy_at(), .None, 1000, Target.parse("[fe80::1%en0]:7")?)) {
+                .Ok(fd) => {
+                    Stream.close(move fd)
+                    assert false
+                },
+                .Err(e) => assert e == .BadTarget,
+            }
+        }
+    }
+}
+
+test "HTTP refuses with the status for the reason" {
+    provide { SimHost, Connect.Direct } {
+        let cases = [
+            ("GET http://echo.test/ HTTP/1.1", "405"),
+            ("CONNECT 10.0.0.1:7 HTTP/1.1", "403"),
+            ("CONNECT [::ffff:10.0.0.1]:7 HTTP/1.1", "403"),
+            ("CONNECT 192.0.2.9:7 HTTP/1.1", "502"),
+            ("CONNECT [fe80::1%en0]:7 HTTP/1.1", "400"),
+            ("CONNECT echo.test HTTP/1.1", "400"),
+            ("CONNECT echo.test:7\r HTTP/1.1", "400"),
+            ("CONNECT echo\0.test:7 HTTP/1.1", "400"),
+            // Two readers could take each of these in two ways.
+            ("CONNECT echo.test:7 HTTP/1.1\r\nTransfer-Encoding: chunked", "400"),
+            ("CONNECT echo.test:7 HTTP/1.1\r\nContent-Length: 5", "400"),
+            ("CONNECT echo.test:7 HTTP/1.1\r\nHost : a", "400"),
+            ("CONNECT echo.test:7 HTTP/1.1\nHost: a", "400"),
+            ("CONNECT echo.test:7 HTTP/1.1\r\nHost: a\0b", "400"),
+            ("CONNECT echo.test:7 HTTP/1.1\r\nHost: a\r\n b", "400"),
+        ]
+        for (request, status) in cases {
+            let got = talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(std.bytes.of_str("$request\r\n\r\n")))?
+            assert got.starts_with("HTTP/1.1 $status ")
+        }
+    }
+}
+
+test "an address written as a name is not looked up" {
+    provide { SimHost, Connect.Direct } {
+        let request = b"\x05\x01\x00\x05\x01\x00\x03\x09192.0.2.1\x00\x07ping".to_vec()
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(request))? == "${SOCKS_OK}ping"
+        let zoned = b"\x05\x01\x00\x05\x01\x00\x03\x0bfe80::1%en0\x00\x07".to_vec()
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Raw(zoned))?.starts_with("\\x05\\x00\\x05\\x08")
+    }
+}
+
+test "the next address of a name is tried, but not past one that is not allowed, nor past the eighth" {
+    provide { SimHost, Connect.Direct } {
+        for (name, answer) in [("second.test:7", "ping"), ("mixed.test:7", "Error.NotAllowed"), ("eight.test:7", "ping"), ("nine.test:7", "Error.Refused")] {
+            assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Ours { protocol: .Socks5, login: .None, to: Target.parse(name)? })? == answer
+        }
+    }
+}
+
+test "an odd spelling of an IPv4 address is no name" {
+    for s in ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.1", "127.0x1", "0X7F000001", "127.0.0.1", "127.1.", "127.0.0.1.", "127.1..", "."] {
+        assert (try Name.parse(s)).is_err()
+    }
+    for s in ["localhost", "db1", "1.example", "example.com.", "xn--p1ai", "0x.example"] { assert Name.parse(s)?.text() == s }
+}
+
+test "names and logins cannot carry a line end or a separator" {
+    for s in ["", "a\r\nb", "a b", "a:b", "a/b", "a\0b", "b\u{fc}cher.test", "a".repeat(254)] { assert (try Name.parse(s)).is_err() }
+    for s in ["", "a:b", "a\r\nb", "a".repeat(256)] { assert (try Login.new(s, "x")).is_err() }
+    for s in ["", "a\r\nb", "a".repeat(256)] { assert (try Login.new("x", s)).is_err() }
+}
+
+test "a client that stalls, trickles or never stops is cut off" {
+    provide { SimHost, Connect.Direct } {
+        for start in ["", "\x05", "\x05\x01\x00\x05\x01", "CONNECT echo"] {
+            let got = talk_to_proxy(Config { access: .Open, connects: 2, handshake_ms: 50 }, .Stall(std.bytes.of_str(start)))?
+            assert got == "" || got == "\\x05\\x00"
+        }
+        assert talk_to_proxy(Config { access: .Open, connects: 2, handshake_ms: 50 }, .Trickle)? == "gone"
+        let endless = std.bytes.of_str("CONNECT ${"a".repeat(9000)}")
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Stall(endless))?.starts_with("HTTP/1.1 431 ")
+    }
+}
+
+test "a proxy whose reply never ends costs our client a limited time and size" {
+    provide { SimHost } {
+        assert ask_endless("a")? == "Error.TimedOut"
+        assert ask_endless("a".repeat(1000))? == "Error.BadProxy"
+    }
+}
+
+test "a tunnel with one side ended still ends at the idle limit" {
+    provide { SimHost, Connect.Direct } {
+        let request = std.bytes.of_str("CONNECT 192.0.2.1:9 HTTP/1.1\r\n\r\nhello?")
+        assert talk_to_proxy(Config { access: .Open, connects: 2, idle_ms: 100 }, .Raw(request))? == HTTP_OK
+    }
+}
+
+test "stopping the server leaves no connection behind" {
+    provide { SimHost, Connect.Direct } {
+        assert talk_to_proxy(Config { access: .Open, connects: 2 }, .Leave)? == "left"
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "a server whose listener is gone closes its clients and returns" {
+    provide { SimHost, Connect.Direct } {
+        provide { LostListener } {
+            // Our own two sockets are closed by then; any other would be the server's.
+            assert lose_listener()? == "the listener is gone"
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+test "a connection that cannot be prepared is closed" {
+    // The client's, the one to its target, and the one our own client dials.
+    for good in [0u64, 1, 2] {
+        provide { SimHost } {
+            provide { PrepareFails(good), Connect.Direct } {
+                let got = talk_to_proxy(Config { access: .Open, connects: 2 }, .Ours { protocol: .Http, login: .None, to: Target.parse("echo.test:7")? })?
+                assert got.starts_with("Error.")
+                assert std.sim.NetCtrl.open_socket_count() == 0
+            }
+        }
+    }
+}
+
+test "a busy tunnel gives way, and is due again without an event" {
+    provide { Counter, Flood(false) } {
+        let t = tunnel_new(std.os.from_raw(100), std.os.from_raw(101), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        defer tunnel_close(move t)
+        let scratch = std.bytes.Bytes.new()
+        assert tunnel_turn(mut t, mut scratch, 0)? == .More
+    }
+}
+
+test "a busy tunnel has one turn in each round, however often it is reported" {
+    let reads: Vec<u64> = []
+    for rounds in [1u64, 10] {
+        provide { SimHost } {
+            provide { std.sys.Poll.Test, Rounds(rounds), Counter, Flood(false) } {
+                assert (try hold_one()).is_err()
+                reads.push(Tally.total())
+            }
+        }
+    }
+    assert reads[0] > 0 && reads[1] == 10 * reads[0]
+}
+
+test "a stuck reader costs one chunk and no more wake-ups" {
+    provide { Counter, Flood(true) } {
+        let t = tunnel_new(std.os.from_raw(100), std.os.from_raw(101), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        defer tunnel_close(move t)
+        let scratch = std.bytes.Bytes.new()
+        for _ in 0..3 { assert tunnel_turn(mut t, mut scratch, 0)? == .Waiting }
+        assert t.up.pending.len() == CHUNK
+        assert !interest_of(t.up, t.down).contains(.Readable)
+    }
+}
+
+test "no bytes from a client make the server trap" (seed: u64, mut t: std.Tape) {
+    let seeds: Vec<Vec<u8>> = [
+        std.bytes.of_str("CONNECT echo.test:7 HTTP/1.1\r\nHost: echo.test:7\r\nProxy-Authorization: Basic Ym9iOmh1bnRlcjI=\r\nContent-Length: 0\r\n\r\nmore"),
+        std.bytes.of_str("CONNECT [::ffff:10.0.0.1]:7 HTTP/1.0\r\nproxy-authorization:basic Og==\r\n\r\n"),
+        b"\x05\x02\x00\x02\x01\x03bob\x07hunter2\x05\x01\x00\x03\x09echo.test\x00\x07more".to_vec(),
+        b"\x05\x01\x00\x05\x01\x00\x03\x0b2001:db8::1\x00\x07".to_vec(),
+        b"\x05\x01\x00\x05\x01\x00\x04\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x07".to_vec(),
+    ]
+    let both = [Access.Password([Login.new("bob", "hunter2")?]), .Open]
+    for _ in 0..200 {
+        let input = mutated(seeds, mut t)
+        for access in both {
+            let h = Hello { rx: std.bytes.Bytes.from_vec(input.clone()), at: 0, stage: .First }
+            // At most two answers come before the last word.
+            for _ in 0..3 { if !(hello_step(mut h, access) is .Say(_)) { break } }
+            assert h.at <= h.rx.len()
+        }
+    }
+}
+
+test "no bytes from a proxy make the client trap" (seed: u64, mut t: std.Tape) {
+    let seeds: Vec<Vec<u8>> = [
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nVia: x\r\n\r\nmore"),
+        std.bytes.of_str("HTTP/1.1 407 No\r\n\r\n"),
+        b"\x05\x02\x01\x00\x05\x00\x00\x03\x02ab\x00\x07more".to_vec(),
+        b"\x05\x00\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00more".to_vec(),
+        b"\x05\x00\x05\x05\x00\x04".to_vec(),
+    ]
+    let login = Option<Login>.Some(Login.new("bob", "hunter2")?)
+    let to = Target.parse("echo.test:7")?
+    let fd = std.os.from_raw(100)
+    defer forget(move fd)
+    provide { SimHost } {
+        for _ in 0..100 {
+            for protocol in [Protocol.Http, Protocol.Socks5] {
+                let input = mutated(seeds, mut t)
+                provide { Feed(move input) } {
+                    let talk = talk_open(1_000_000_000)?
+                    defer talk_close(mut talk)
+                    let _: Option<()> = try {
+                        match protocol {
+                            .Http => http_ask(mut talk, fd, to, login)?,
+                            .Socks5 => socks5_ask(mut talk, fd, to, login)?,
+                        }
+                    }
+                    assert talk.at <= talk.rx.len()
+                }
+            }
+        }
+    }
+}
