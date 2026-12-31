@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "blood_netip"
       url: "https://github.com/sting8k/blood-netip.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "157c68dcb03ceb6eb01186c0122e2a4d92bfbf47"
-      hash: "blake3:2e48e06b9f4eb710fbaf91069243930d08c54b32242f15a8ae107fef6ea828ce"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "36ea6a4a3b0b26eb5e507c51f015aa7c62c3c351"
+      hash: "blake3:2b680e6f34ccf0550e1040046db7a4cf0d653cad3254a60ae42c34e9a4885bbb"
     }
   ]
 }

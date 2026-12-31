@@ -160,7 +160,7 @@ priv fn talk_to_proxy(config: Config, client: Client) -> str needs { std.sys.Net
     race_servers(front, back, config, client)
 }
 
-// No arm of this `race` may fail: compiler 0.0.26 then refuses some of the tests with `UseUninit`.
+// No arm of this `race` may fail: compilers 0.0.26 and 0.0.28 then refuse one of the tests with `UseUninit`.
 priv fn race_servers(front: std.os.Fd, back: std.os.Fd, config: Config, client: Client) -> str needs { std.sys.Net, std.sys.Clock, Dial, Listener, Connect, Stream, Wait, std.tasks.Tasks } {
     race {
         ask(client)

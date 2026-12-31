@@ -29,7 +29,7 @@ try() {
 Package {
     name: "app"
     entry: "app.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     deps: [
         Dep { name: "blood_socks", source: .Git { url: "file://$lib", rev: "$(git -C "$lib" rev-parse HEAD)" }, caps: $3 }
     ]

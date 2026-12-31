@@ -3,13 +3,13 @@
 /// `.Net` must never be added to `caps`, since it would let the package reach the host's DNS.
 Package {
     name: "blood_socks"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Scheduler]
     test_caps: [.Net, .Clock, .Random, .Scheduler]
     deps: [
         Dep {
             name: "blood_netip"
-            source: .Git { url: "https://github.com/sting8k/blood-netip.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/sting8k/blood-netip.git", tag: "v0.2.0" }
             caps: []
         }
     ]
