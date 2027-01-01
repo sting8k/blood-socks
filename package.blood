@@ -3,7 +3,7 @@
 /// `.Net` must never be added to `caps`, since it would let the package reach the host's DNS.
 Package {
     name: "blood_socks"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: [.Scheduler]
     test_caps: [.Net, .Clock, .Random, .Scheduler]
     deps: [

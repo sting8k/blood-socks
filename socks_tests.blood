@@ -199,7 +199,7 @@ test "a connection that cannot be prepared is closed" {
 
 test "a busy tunnel gives way, and is due again without an event" {
     provide { Counter, Flood(false) } {
-        let t = tunnel_new(std.os.from_raw(100), std.os.from_raw(101), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let t = tunnel_new(made_up(0)?, made_up(1)?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
         defer tunnel_close(move t)
         let scratch = std.bytes.Bytes.new()
         assert tunnel_turn(mut t, mut scratch, 0)? == .More
@@ -221,7 +221,7 @@ test "a busy tunnel has one turn in each round, however often it is reported" {
 
 test "a stuck reader costs one chunk and no more wake-ups" {
     provide { Counter, Flood(true) } {
-        let t = tunnel_new(std.os.from_raw(100), std.os.from_raw(101), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let t = tunnel_new(made_up(0)?, made_up(1)?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
         defer tunnel_close(move t)
         let scratch = std.bytes.Bytes.new()
         for _ in 0..3 { assert tunnel_turn(mut t, mut scratch, 0)? == .Waiting }
@@ -260,7 +260,7 @@ test "no bytes from a proxy make the client trap" (seed: u64, mut t: std.Tape) {
     ]
     let login = Option<Login>.Some(Login.new("bob", "hunter2")?)
     let to = Target.parse("echo.test:7")?
-    let fd = std.os.from_raw(100)
+    let fd = made_up(0)?
     defer forget(move fd)
     provide { SimHost } {
         for _ in 0..100 {
